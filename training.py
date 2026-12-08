@@ -1,16 +1,14 @@
 import os
 import time
-import pathlib
-import argparse
-import warnings
 
 import numpy as np
 import os.path as osp
 
+from arguments import parse_args
 from model.transformer import multiheaded
 from model.alignn import EdgeGatedGraphConv
 from model.graphformer import Graphformer, encoder
-from utils.datasets import StructureDataset
+from data.dataset import StructureDataset
 
 import torch
 import torch.nn as nn
@@ -23,11 +21,11 @@ from lightning.fabric.strategies import FSDPStrategy
 def train(args, model, loader, optimizer, criterion, fabric):
     model.train()
     optimizer.zero_grad()
-    epoch_loss = torch.zeros(2).to(fabric.local_rank)
+    epoch_loss = torch.zeros(2, device=fabric.device)
 
     for iteration, (g, lg, fg, target, _) in enumerate(loader):
 
-        is_accumulating = iteration % args.n_cum != 0
+        is_accumulating = not ((iteration + 1) % args.n_cum == 0 or (iteration + 1) == len(loader))
 
         with fabric.no_backward_sync(model, enabled=is_accumulating):
             output, _, _, _, _ = model(g, lg, fg)
@@ -39,8 +37,9 @@ def train(args, model, loader, optimizer, criterion, fabric):
             optimizer.zero_grad()
 
         # Save Loss
-        epoch_loss[0] += (loss.item() * args.n_cum)
-        epoch_loss[1] += args.batch_size
+        n = target.size(0)
+        epoch_loss[0] += loss.item() * args.n_cum * n
+        epoch_loss[1] += n
 
     fabric.all_reduce(epoch_loss, reduce_op='sum')
     epoch_loss = epoch_loss[0] / epoch_loss[1]
@@ -48,42 +47,74 @@ def train(args, model, loader, optimizer, criterion, fabric):
     return model, optimizer, epoch_loss
 
 
-def validate(args, model, loader, criterion, fabric):
+def weighted_mse(weights):
+    """MSE training loss with a per-target weight; equals nn.MSELoss when all weights are 1."""
+    def criterion(output, target):
+        return (weights * ((output - target) ** 2).mean(dim=0)).mean()
+    return criterion
+
+
+def check_splits(args, dataset, training_data, validation_data):
+    for name, split in (('training', training_data), ('validation', validation_data)):
+        if len(split) == 0:
+            raise ValueError(f'{name} split is empty: {len(dataset)} structures with train_split={args.train_split}, '
+                             f'val_split={args.val_split}; use a larger dataset or adjust --train_split/--val_split')
+
+
+def get_loss_weights(args, training_data, dataset, fabric):
+    """Per-target loss weights as a tensor of shape (out_dims,): ones, user values, or 1/variance normalised to mean 1."""
+    rows = [dataset.id_prop_data[i][1:] for i in training_data.indices]
+    num_targets = len(rows[0])
+    if num_targets != args.out_dims:
+        raise ValueError(f'targets in id_prop.csv have {num_targets} columns but --out_dims is {args.out_dims}')
+    if args.loss_weights is None:
+        weights = np.ones(args.out_dims)
+    elif args.loss_weights == 'auto':
+        targets = np.array(rows, dtype=np.float64)
+        variances = np.var(targets, axis=0, ddof=0)
+        if np.any(variances == 0):
+            raise ValueError(f'Cannot compute automatic loss weights: zero variance for targets {np.flatnonzero(variances == 0).tolist()} on the training split')
+        weights = 1.0 / variances
+        weights = weights / weights.mean()
+    else:
+        weights = np.array(args.loss_weights, dtype=np.float64)
+    fabric.print(f'Loss weights: {[round(float(w), 6) for w in weights]}')
+    return torch.tensor(weights, dtype=torch.float32, device=fabric.device)
+
+
+def validate(args, model, loader, criterion, fabric, weights):
     model.eval()
-    epoch_error = torch.zeros(2).to(fabric.local_rank)
-    epoch_indiv_error = [torch.zeros(2).to(fabric.local_rank) for _ in range(args.out_dims)]
+    epoch_error = torch.zeros(2, device=fabric.device)
+    epoch_indiv_error = torch.zeros(args.out_dims + 1, device=fabric.device)  # per-target L1 sums, last entry is the sample count
 
     for g, lg, fg, target, _ in loader:
         with torch.no_grad():
             output, _, _, _, _ = model(g, lg, fg)
 
         # Get overall loss and error
+        n = target.size(0)
         error = criterion(output, target)
-        epoch_error[0] += error.item()
-        epoch_error[1] += args.batch_size
+        epoch_error[0] += error.item() * n
+        epoch_error[1] += n
 
-        # Get individual errors
-        if args.out_dims > 1:
-            targets = torch.hsplit(target, int(target.shape[1]))
-            outputs = torch.hsplit(output, int(output.shape[1]))
-            individual_errors = [criterion(outputs[i], targets[i]) for i in range(len(outputs))]
-            for i, error in enumerate(individual_errors):
-                epoch_indiv_error[i][0] += error.item()
-                epoch_indiv_error[i][1] += args.batch_size
+        # Get individual errors (summed over samples)
+        epoch_indiv_error[:-1] += (output - target).abs().sum(dim=0)
+        epoch_indiv_error[-1] += n
 
     fabric.all_reduce(epoch_error, reduce_op='sum')
     epoch_error = epoch_error[0] / epoch_error[1]
-    if args.out_dims > 1:
-        for i, error in enumerate(epoch_indiv_error):
-            error = fabric.all_reduce(error, reduce_op='sum')
-            epoch_indiv_error[i] = error[0] / error[1]
+    fabric.all_reduce(epoch_indiv_error, reduce_op='sum')
+    epoch_indiv_error = epoch_indiv_error[:-1] / epoch_indiv_error[-1]
 
-    error_str = 'Validation error: %.4f' % epoch_error
+    # Model selection metric: mean over targets of sqrt(w_k) * L1_k (equals the overall L1 when all weights are 1)
+    selection_error = (weights.sqrt() * epoch_indiv_error).mean()
+
+    error_str = 'Validation error: %.4f | Selection error: %.4f' % (epoch_error, selection_error)
     if args.out_dims > 1:
         for i in range(args.out_dims):
             error_str += str(f' | {args.out_names[i]} Error: {epoch_indiv_error[i]}')
     fabric.print(error_str)
-    return epoch_error, epoch_indiv_error
+    return epoch_error, epoch_indiv_error, selection_error
 
 
 def main(args):
@@ -106,12 +137,15 @@ def main(args):
     else:
         fabric = Fabric(accelerator='auto', devices=args.n_devices, num_nodes=args.n_nodes, loggers=logger)
     fabric.launch()
+    fabric.seed_everything(args.seed)
 
     # ------------------------------------- DATASET SETUP -------------------------------------
     dataset = StructureDataset(args, process=args.process)
-    training_data, validation_data = torch.utils.data.random_split(dataset, [args.train_split, args.val_split])
+    training_data, validation_data = torch.utils.data.random_split(dataset, [args.train_split, args.val_split], generator=torch.Generator().manual_seed(args.seed))
+    check_splits(args, dataset, training_data, validation_data)
+    weights = get_loss_weights(args, training_data, dataset, fabric)
     training_loader = DataLoader(training_data, collate_fn=dataset.collate_tt, batch_size=args.batch_size, shuffle=True)
-    validation_loader = DataLoader(validation_data, collate_fn=dataset.collate_tt, batch_size=args.batch_size, shuffle=True)
+    validation_loader = DataLoader(validation_data, collate_fn=dataset.collate_tt, batch_size=args.batch_size, shuffle=False)
     training_loader, validation_loader = fabric.setup_dataloaders(training_loader), fabric.setup_dataloaders(validation_loader)
 
     # ------------------------------------- MODEL, OPTIMIZER AND LOSS/ERROR FUNCTION SETUP -------------------------------------
@@ -126,8 +160,7 @@ def main(args):
                  f'\tParameters - {num_params}')
 
     if args.load_model == 1:
-        warnings.warn('Pre-Training Strategy not yet Implemented')
-        exit()
+        raise NotImplementedError('Fine-tuning from a pre-trained checkpoint is not yet implemented')
         # model.freeze_train()
 
     model = fabric.setup_module(model)
@@ -146,7 +179,7 @@ def main(args):
         state_dicts = {'model': model, 'optimizer': optimizer}
         fabric.load(lowest_path, state=state_dicts)
 
-    train_loss = nn.MSELoss()
+    train_loss = weighted_mse(weights)
     val_loss = nn.L1Loss()
 
     # -------------------------------- TRAINING AND VALIDATION --------------------------------
@@ -163,7 +196,7 @@ def main(args):
 
         # ------------------- VALIDATION -------------------
         validation_start_time = time.time()
-        epoch_error, epoch_indiv_error = validate(args, model, validation_loader, val_loss, fabric)
+        epoch_error, epoch_indiv_error, selection_error = validate(args, model, validation_loader, val_loss, fabric, weights)
         fabric.print(f'Validation time: {time.time() - validation_start_time} seconds')
 
         # ------------------- LOG RESULTS ------------------
@@ -171,15 +204,15 @@ def main(args):
         per_epoch_times.append(per_epoch_time)
         fabric.print('Completed Epoch %d of %d in %.2f s' % (epoch, args.epochs, per_epoch_time))
 
-        results = {'Train Loss': epoch_loss, 'Validation Error': epoch_error}
+        results = {'Train Loss': epoch_loss, 'Validation Error': epoch_error, 'Selection Error': selection_error}
         if args.out_dims > 1:
             for i in range(args.out_dims):
                 results[f'{args.out_names[i]} Error'] = epoch_indiv_error[i]
         fabric.log_dict(results, step=epoch)
 
         # ------------- SAVE LOWEST ERROR MODEL ------------
-        if epoch_error < lowest_error:
-            lowest_error = epoch_error
+        if selection_error < lowest_error:
+            lowest_error = selection_error
             state = {'model': model, 'optimizer': optimizer}
             fabric.save(osp.join(args.model_path, args.lowest_model), state)
 
@@ -198,73 +231,5 @@ def main(args):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Implementation of Training strategy for the Molecular Graph Transformer")
-    # Fabric Arguments
-    parser.add_argument('--n_devices', type=int, default=8, help='number of gpus/cpus that the code has access to (default: 8)')
-    parser.add_argument('--n_nodes', type=int, default=1, help='number of nodes/computers on which the model is being trained (default: 1)')
-    parser.add_argument('--accelerator', type=str, default='cuda', choices=['cpu', 'gpu', 'mps', 'cuda', 'tpu'],
-                        help='device type on which the training is happening [cpu, gpu, mps (apple M1/M2 only), cuda (NVIDIA GPUs only), tpu] (default: cuda)')
-    # Save and Load Arguments
-    parser.add_argument('--root', type=str, help='root directory for all datasets (default: None)', required=True)
-    parser.add_argument('--model_path', type=str, help='directory in which to save the trained model', required=True)
-    parser.add_argument('--run_name', type=str, default=None, help='name of run for logging purposes')
-    parser.add_argument('--save_dir', type=str, default=None, help='directory in which to save the test results')
-    parser.add_argument('--pretrain_model', type=str, default='pretrain.ckpt', help='name with which to save the pretrained model')
-    parser.add_argument('--final_model', type=str, default='end_model.ckpt', help='name with which to save the model')
-    parser.add_argument('--lowest_model', type=str, default='lowest.ckpt', help='name with which to save the model with the best performance')
-    parser.add_argument('--load_model', type=int, default=0, choices=[0, 1, 2], help='whether there is a model to be loaded (0: no model loading, 1: load pretrained, 2: load checkpoint)')
-    parser.add_argument('--out_names', nargs='+', type=str, default=None, help='names of the outputs [for logging purposes only]')
-    # Training Arguments
-    parser.add_argument('--n_cum', type=int, default=8, help='number of batches to accumulate the error for')
-    parser.add_argument('--batch_size', type=int, default=2, help='batch size for training (default: 2)')
-    parser.add_argument('--train_split', type=float, default=0.8, help='number of items in dataset to be used for training (default: 0.8)')
-    parser.add_argument('--val_split', type=float, default=0.2, help='number of items in dataset to be used for validation (default: 0.2)')
-    parser.add_argument('--epochs', type=int, default=100, help='number of epochs to train for (default: 100)')
-    parser.add_argument('--begin_epoch', type=int, default=1, help='set to restart training from a specific epoch')
-    parser.add_argument('--lr', type=float, default=0.0001, help='learning rate (default: 0.0001)')
-    parser.add_argument('--decay', type=float, default=1e-5, help='weight decay for the optimizers (default: 1e-5)')
-    # Model and Dataset Arguments
-    parser.add_argument('--process', type=int, default=1, choices=[0, 1], help='whether the graphs for the structures/molecules need to be created during dataset loading (default: True)')
-    parser.add_argument('--max_nei_num', type=int, default=12, help='maximum number of neighbour allowed for each atom in the local graph (default: 12)')
-    parser.add_argument('--local_radius', type=int, default=8, help='radius used to form the local graph (default: 8)')
-    parser.add_argument('--periodic', type=int, default=1, choices=[0, 1], help='whether the input structure is a periodic structure or not (default: True)')
-    parser.add_argument('--periodic_radius', type=int, default=12, help='radius used to form the fully connected graph (default: 12)')
-    parser.add_argument('--num_atom_fea', type=int, default=90, help='length of feature vector for atoms (default: 90)')
-    parser.add_argument('--num_edge_fea', type=int, default=1, help='length of feature vector for edges in local graph (default: 1)')
-    parser.add_argument('--num_angle_fea', type=int, default=1, help='length of feature vector for edges in line graph (default: 1)')
-    parser.add_argument('--num_pe_fea', type=int, default=10, help='length of feature vector for atom\'s positional encoding (default: 10)')
-    parser.add_argument('--num_clmb_fea', type=int, default=1, help='length of feature vector for edges in fully connected graph (default: 1)')
-    parser.add_argument('--num_edge_bins', type=int, default=80, help='number of bins for RBF expansion of edges in local graph (default: 80)')
-    parser.add_argument('--num_angle_bins', type=int, default=40, help='number of bins for RBF expansion of edges in line graph (default: 40)')
-    parser.add_argument('--num_clmb_bins', type=int, default=120, help='number of bins for RBF expansion of edges in fully connected graph (default: 120)')
-    parser.add_argument('--embedding_dims', type=int, default=128, help='dimension of embedding layer (default: 128)')
-    parser.add_argument('--hidden_dims', type=int, default=512, help='dimensions of each hidden layer (default: 512)')
-    parser.add_argument('--out_dims', type=int, default=3, help='length of output vector of the network (default: 3)')
-    parser.add_argument('--num_layers', type=int, default=1, help='number of encoders in the network (default: 1)')
-    parser.add_argument('--n_mha', type=int, default=1, help='number of attention layers in each encoder (default: 1)')
-    parser.add_argument('--n_alignn', type=int, default=3, help='number of graph convolutions in each encoder (default: 3)')
-    parser.add_argument('--n_gnn', type=int, default=3, help='number of graph convolutions in each encoder (default: 3)')
-    parser.add_argument('--n_heads', type=int, default=4, help='number of attention heads (default: 4)')
-    parser.add_argument('--residual', type=int, default=1, choices=[0, 1], help='whether to add residuality to the network or not (default: True)')
-
-    args = parser.parse_args()
-
-    if args.out_names is None:
-        args.out_names = []
-        for i in range(args.out_dims):
-            args.out_names.append(str(i + 1))
-    assert len(args.out_names) == args.out_dims, 'number of outputs and output names not the same'
-    args.residual = bool(args.residual)
-    args.periodic = bool(args.periodic)
-    args.process = bool(args.process)
-
-    if args.save_dir is None:
-        args.save_dir = osp.join(os.getcwd(), 'output', 'train')
-        if not osp.exists(args.save_dir):
-            directory = pathlib.Path(args.save_dir)
-            directory.mkdir(parents=True, exist_ok=True)
-
-    if args.run_name is None:
-        args.run_name = f'{args.num_layers}_{args.n_mha}_{args.n_alignn}_{args.n_gnn}'
-
+    args = parse_args('train')
     main(args)

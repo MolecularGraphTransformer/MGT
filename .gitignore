@@ -2,7 +2,7 @@
 *.sh
 
 # Byte-compiled / optimized / DLL Files
-__pycache__/
+**/__pycache__/
 *.py[cod]
 
 # C Extensions
@@ -18,3 +18,8 @@ mgt.p*
 
 # Pycharm folder
 .idea/
+
+# Miscelaneous
+.claude/
+*venv*/
+ANALYSIS.md

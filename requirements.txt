@@ -1,0 +1,26 @@
+# MGT requirements (Python 3.10-3.12)
+#
+# Install torch FIRST from the right PyTorch index, then the rest:
+#   CPU : pip install torch==2.3.0 --index-url https://download.pytorch.org/whl/cpu
+#   CUDA: pip install torch==2.3.0 --index-url https://download.pytorch.org/whl/cu121   (or the matching cuXXX index)
+#   then: pip install -r requirements.txt
+#
+# DGL wheels come from https://data.dgl.ai/wheels/torch-2.3/repo.html (CPU) or the cuXXX variant,
+# e.g. https://data.dgl.ai/wheels/torch-2.3/cu121/repo.html (change the --find-links line below for CUDA).
+# DGL 2.2.1 Windows wheels support torch <= 2.3.
+#
+# Tested with (Windows, Python 3.12, CPU): torch 2.3.0+cpu, dgl 2.2.1, lightning 2.6.6, numpy 1.26.4,
+# scipy 1.17.1, torchdata 0.9.0, pydantic 2.14.4, pymatgen 2026.10.24, pandas 3.0.6, openpyxl 3.1.5
+
+--find-links https://data.dgl.ai/wheels/torch-2.3/repo.html
+
+torch==2.3.0
+dgl==2.2.1
+numpy<2
+torchdata<0.10  # DGL needs torchdata.datapipes, removed in 0.10
+pydantic>=2
+scipy
+lightning>=2.4
+pymatgen
+pandas
+openpyxl  # only for utils/make_atom_init.py

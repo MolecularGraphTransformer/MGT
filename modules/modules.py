@@ -35,4 +35,4 @@ class RBFExpansion(nn.Module):
             self.gamma = 1 / (lenghtscale ** 2)
 
     def forward(self, x: Tensor):
-        return torch.exp(-self.gamma * (x.unsqueeze(1) - self.centers) ** 2)
+        return torch.exp(-self.gamma * (x.unsqueeze(-1) - self.centers) ** 2)

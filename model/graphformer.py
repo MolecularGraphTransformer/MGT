@@ -77,7 +77,7 @@ class encoder(nn.Module):
             out = self.normalizer(out)
 
         if self.residual:
-            out += x
+            out = out + x
 
         return out, y, z, f
 
@@ -86,20 +86,22 @@ class Graphformer(nn.Module):
     def __init__(self, args):
         super(Graphformer, self).__init__()
 
+        self.num_edge_fea, self.num_angle_fea, self.num_clmb_fea = args.num_edge_fea, args.num_angle_fea, args.num_clmb_fea
+
         self.atom_embedding = modules.MLPLayer(args.num_atom_fea, args.hidden_dims)
         self.positional_embedding = modules.MLPLayer(args.num_pe_fea, args.hidden_dims)
         self.edge_expansion = modules.RBFExpansion(vmin=0, vmax=args.local_radius, bins=args.num_edge_bins)
         self.edge_embedding = nn.Sequential(
-            modules.MLPLayer(args.num_edge_bins, args.embedding_dims),
+            modules.MLPLayer(args.num_edge_fea * args.num_edge_bins, args.embedding_dims),
             modules.MLPLayer(args.embedding_dims, args.hidden_dims)
         )
         self.angle_expansion = modules.RBFExpansion(vmin=-1, vmax=1, bins=args.num_angle_bins)
         self.angle_embedding = nn.Sequential(
-            modules.MLPLayer(args.num_angle_bins, args.embedding_dims),
+            modules.MLPLayer(args.num_angle_fea * args.num_angle_bins, args.embedding_dims),
             modules.MLPLayer(args.embedding_dims, args.hidden_dims)
         )
         self.fc_embedding = nn.Sequential(
-            modules.MLPLayer(1, args.num_clmb_bins),
+            modules.MLPLayer(args.num_clmb_fea, args.num_clmb_bins),
             modules.MLPLayer(args.num_clmb_bins, args.embedding_dims),
             modules.MLPLayer(args.embedding_dims, args.hidden_dims)
         )
@@ -114,18 +116,25 @@ class Graphformer(nn.Module):
 
     def forward(self, g: dgl.DGLGraph, lg: dgl.DGLGraph, fg: dgl.DGLGraph):
 
-        atom_attr, edge_attr = g.ndata.pop('node_feats'), g.edata.pop('edge_feats')
-        angle_attr = lg.edata.pop('angle_feats')
-        fc_attr = fg.edata.pop('fc_feats')
-        pe_attr = g.ndata.pop('pes')
+        atom_attr, edge_attr = g.ndata['node_feats'], g.edata['edge_feats']
+        angle_attr = lg.edata['angle_feats']
+        fc_attr = fg.edata['fc_feats']
+        pe_attr = g.ndata['pes']
+
+        for name, attr, flag, expected in (('edge', edge_attr, '--num_edge_fea', self.num_edge_fea),
+                                           ('angle', angle_attr, '--num_angle_fea', self.num_angle_fea),
+                                           ('Coulomb', fc_attr, '--num_clmb_fea', self.num_clmb_fea)):
+            if attr.shape[1] != expected:
+                raise ValueError(f'{name} features have width {attr.shape[1]} but {flag} is {expected}; '
+                                 f'the built-in graph construction produces width 1')
 
         # Embed atom and edge properties
         atom_attr = self.atom_embedding(atom_attr)
         pe_attr = self.positional_embedding(pe_attr)
         atom_attr = atom_attr + pe_attr
-        edge_attr = torch.squeeze(self.edge_expansion(edge_attr), dim=1)
+        edge_attr = self.edge_expansion(edge_attr).flatten(start_dim=1)
         edge_attr = self.edge_embedding(edge_attr)
-        angle_attr = torch.squeeze(self.angle_expansion(angle_attr), dim=1)
+        angle_attr = self.angle_expansion(angle_attr).flatten(start_dim=1)
         angle_attr = self.angle_embedding(angle_attr)
         fc_attr = self.fc_embedding(fc_attr)
 

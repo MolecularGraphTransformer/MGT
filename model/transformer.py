@@ -1,12 +1,11 @@
 import math
-from typing import Union, Tuple, Optional
+from typing import Union, Tuple
 
 import dgl
 import torch
 import dgl.function as fn
 import torch.nn.functional as F
 from torch import nn
-from dgl import softmax_edges
 from dgl.nn.functional import edge_softmax
 
 class multiheaded(nn.Module):
@@ -49,8 +48,7 @@ class multiheaded(nn.Module):
         self.lin_query.reset_parameters()
         self.lin_key.reset_parameters()
         self.lin_value.reset_parameters()
-        if self.lin_edge is not None:
-            self.lin_edge.reset_parameters()
+        self.lin_edge.reset_parameters()
 
     def forward(self, g: dgl.DGLGraph, node_feats: torch.Tensor, edge_feats: torch.Tensor):
         r"""
@@ -61,10 +59,6 @@ class multiheaded(nn.Module):
                 The node features
             edge_feats: torch.Tensor
                 The edge features
-            return_attention (bool, optional):
-                If set to :obj:`True`, will additionally return the tuple
-                :obj:`(edge_index, attention_weights)`, holding the computed
-                attention weights for each edge. (default: :obj:`None`)
         """
 
         g = g.local_var()
@@ -75,8 +69,9 @@ class multiheaded(nn.Module):
         g.apply_edges(fn.u_mul_v('query', 'key', 'scores'))
         m = g.edata.pop('scores') + self.lin_edge(edge_feats).view(-1, self.heads, self.out_channels)
         
-        scores = m / math.sqrt(self.out_channels)
-        g.edata['alpha'] = F.dropout(edge_softmax(g, scores).sum(dim=-1).unsqueeze(dim=-1), p=self.dropout)
+        scores = m.sum(dim=-1, keepdim=True) / math.sqrt(self.out_channels)
+        alpha = edge_softmax(g, scores)
+        g.edata['alpha'] = F.dropout(alpha, p=self.dropout, training=self.training)
         g.update_all(fn.u_mul_e('value', 'alpha', 'm'), fn.sum('m', 'h'))
         x = g.ndata.pop('h')
 
@@ -93,7 +88,9 @@ class multiheaded(nn.Module):
             m = self.norm_edge(m)
 
         if self.residual:
-            x += node_feats
+            x = x + node_feats
             y = m + edge_feats
+        else:
+            y = m
 
         return x, y

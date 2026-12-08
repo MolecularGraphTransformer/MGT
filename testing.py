@@ -1,14 +1,12 @@
-import os
 import time
-import pathlib
-import argparse
 import numpy as np
 import os.path as osp
 
+from arguments import parse_args
 from model.transformer import multiheaded
 from model.alignn import EdgeGatedGraphConv
 from model.graphformer import Graphformer, encoder
-from utils.datasets import StructureDataset
+from data.dataset import StructureDataset
 
 import torch
 import torch.nn as nn
@@ -77,12 +75,18 @@ def main(args):
     )
     policy = {encoder, EdgeGatedGraphConv, multiheaded}
     fsdp_strategy = FSDPStrategy(auto_wrap_policy=policy, state_dict_type='full')
-    fabric = Fabric(accelerator=args.accelerator, devices=args.n_devices, num_nodes=args.n_nodes, strategy=fsdp_strategy, loggers=logger)
+    if args.accelerator == 'cpu' or args.accelerator == 'mps':
+        fabric = Fabric(accelerator=args.accelerator, devices=args.n_devices, num_nodes=args.n_nodes, loggers=logger)
+    elif args.accelerator == 'gpu' or args.accelerator == 'cuda':
+        fabric = Fabric(accelerator=args.accelerator, devices=args.n_devices, num_nodes=args.n_nodes, strategy=fsdp_strategy, loggers=logger)
+    else:
+        fabric = Fabric(accelerator='auto', devices=args.n_devices, num_nodes=args.n_nodes, loggers=logger)
     fabric.launch()
+    fabric.seed_everything(args.seed)
 
     # ------------------------------------- DATASET SETUP -------------------------------------
     data = StructureDataset(args, process=args.process)
-    testing_loader = GraphDataLoader(data, collate_fn=data.collate_tt, batch_size=1, shuffle=True)
+    testing_loader = GraphDataLoader(data, collate_fn=data.collate_tt, batch_size=1, shuffle=False)
     testing_loader = fabric.setup_dataloaders(testing_loader)
 
     # ------------------------------------- MODEL AND LOSS/ERROR FUNCTION SETUP -------------------------------------
@@ -100,61 +104,5 @@ def main(args):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Implementation of Pre-Training strategy for the Molecular Graph Transformer")
-    # Fabric Arguments
-    parser.add_argument('--n_devices', type=int, default=1, help='number of gpus/cpus that the code has access to (default: 8)')
-    parser.add_argument('--n_nodes', type=int, default=1, help='number of nodes/computers on which the model is being trained (default: 1)')
-    parser.add_argument('--accelerator', type=str, default='cuda', choices=['cpu', 'gpu', 'mps', 'cuda', 'tpu'],
-                        help='device type on which the training is happening [cpu, gpu, mps (apple M1/M2 only), cuda (NVIDIA GPUs only), tpu] (default: cuda)')
-    # Save and Load Arguments
-    parser.add_argument('--root', type=str, help='root directory for all datasets (default: None)', required=True)
-    parser.add_argument('--model_path', type=str, help='directory in which to save the trained model', required=True)
-    parser.add_argument('--run_name', type=str, default=None, help='name of run for logging purposes')
-    parser.add_argument('--save_dir', type=str, default=None, help='directory in which to save the test results')
-    parser.add_argument('--model_name', type=str, default='lowest.ckpt', help='name of the model to load')
-    parser.add_argument('--out_names', nargs='+', type=str, default=None, help='names of the outputs [for logging purposes only]')
-    # Model and Dataset Arguments
-    parser.add_argument('--process', type=int, default=1, choices=[0, 1], help='whether the graphs for the structures/molecules need to be created during dataset loading (default: True)')
-    parser.add_argument('--max_nei_num', type=int, default=12, help='maximum number of neighbour allowed for each atom in the local graph (default: 12)')
-    parser.add_argument('--local_radius', type=int, default=8, help='radius used to form the local graph (default: 8)')
-    parser.add_argument('--periodic', type=int, default=1, choices=[0, 1], help='whether the input structure is a periodic structure or not (default: True)')
-    parser.add_argument('--periodic_radius', type=int, default=12, help='radius used to form the fully connected graph (default: 12)')
-    parser.add_argument('--num_atom_fea', type=int, default=90, help='length of feature vector for atoms (default: 90)')
-    parser.add_argument('--num_edge_fea', type=int, default=1, help='length of feature vector for edges in local graph (default: 1)')
-    parser.add_argument('--num_angle_fea', type=int, default=1, help='length of feature vector for edges in line graph (default: 1)')
-    parser.add_argument('--num_pe_fea', type=int, default=10, help='length of feature vector for atom\'s positional encoding (default: 10)')
-    parser.add_argument('--num_clmb_fea', type=int, default=1, help='length of feature vector for edges in fully connected graph (default: 1)')
-    parser.add_argument('--num_edge_bins', type=int, default=80, help='number of bins for RBF expansion of edges in local graph (default: 80)')
-    parser.add_argument('--num_angle_bins', type=int, default=40, help='number of bins for RBF expansion of edges in line graph (default: 40)')
-    parser.add_argument('--num_clmb_bins', type=int, default=120, help='number of bins for RBF expansion of edges in fully connected graph (default: 120)')
-    parser.add_argument('--embedding_dims', type=int, default=128, help='dimension of embedding layer (default: 128)')
-    parser.add_argument('--hidden_dims', type=int, default=512, help='dimensions of each hidden layer (default: 512)')
-    parser.add_argument('--out_dims', type=int, default=3, help='length of output vector of the network (default: 3)')
-    parser.add_argument('--num_layers', type=int, default=1, help='number of encoders in the network (default: 1)')
-    parser.add_argument('--n_mha', type=int, default=1, help='number of attention layers in each encoder (default: 1)')
-    parser.add_argument('--n_alignn', type=int, default=3, help='number of graph convolutions in each encoder (default: 3)')
-    parser.add_argument('--n_gnn', type=int, default=3, help='number of graph convolutions in each encoder (default: 3)')
-    parser.add_argument('--n_heads', type=int, default=4, help='number of attention heads (default: 4)')
-    parser.add_argument('--residual', type=int, default=1, choices=[0, 1], help='whether to add residuality to the network or not (default: True)')
-
-    args = parser.parse_args()
-
-    if args.out_names is None:
-        args.out_names = []
-        for i in range(args.out_dims):
-            args.out_names.append(str(i + 1))
-    assert len(args.out_names) == args.out_dims, 'number of outputs and output names not the same'
-    args.residual = bool(args.residual)
-    args.periodic = bool(args.periodic)
-    args.process = bool(args.process)
-
-    if args.save_dir is None:
-        args.save_dir = osp.join(os.getcwd(), 'output', 'test')
-        if not osp.exists(args.save_dir):
-            directory = pathlib.Path(args.save_dir)
-            directory.mkdir(parents=True, exist_ok=True)
-
-    if args.run_name is None:
-        args.run_name = f'{args.num_layers}_{args.n_mha}_{args.n_alignn}_{args.n_gnn}'
-
+    args = parse_args('test')
     main(args)
